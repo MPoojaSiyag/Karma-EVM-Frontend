@@ -120,9 +120,6 @@ export default function SubmitPriceClient() {
   const [lookupMode, setLookupMode] = useState<'oracle' | 'pool'>(initialMode);
   const [oracleAddressInput, setOracleAddressInput] = useState(oracleParam);
   const [poolAddressInput, setPoolAddressInput] = useState(poolParam);
-  const [activeKarmaAddress, setActiveKarmaAddress] = useState<Address | undefined>(
-    !poolParam && isAddress(oracleParam) ? (oracleParam as Address) : undefined
-  );
 
   // Sync state if search params change via navigation
   useEffect(() => {
@@ -135,11 +132,6 @@ export default function SubmitPriceClient() {
     } else if (currentOracle) {
       setLookupMode('oracle');
       setOracleAddressInput(currentOracle);
-      if (isAddress(currentOracle)) {
-        setActiveKarmaAddress(currentOracle as Address);
-      } else {
-        setActiveKarmaAddress(undefined);
-      }
     }
   }, [searchParams]);
 
@@ -182,6 +174,59 @@ export default function SubmitPriceClient() {
     return `https://sepolia.etherscan.io/address/${addr}`;
   };
 
+  // ── On-chain Reads for Pool Query (if user uses Pool mode) ────────────────
+  const poolQueryAddress = isAddress(poolAddressInput.trim())
+    ? (poolAddressInput.trim() as Address)
+    : undefined;
+
+  const { data: poolData, isLoading: isPoolLoading } = useReadContracts({
+    contracts: [
+      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'poolName' },
+      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'oracle' },
+      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'baseToken' },
+      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'bullCoin' },
+      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'bearCoin' },
+    ],
+    query: { enabled: !!poolQueryAddress && lookupMode === 'pool' },
+  });
+
+  const poolName = poolData?.[0]?.result as string | undefined;
+  const poolOracleAddress = poolData?.[1]?.result as Address | undefined;
+
+  // Check if KarmaAdapterFactory has cached an oracle for this pool
+  const { data: factoryCachedOracle, refetch: refetchFactoryKarma } = useReadContracts({
+    contracts: [
+      {
+        address: karmaFactoryAddress,
+        abi: KarmaAdapterFactoryABI,
+        functionName: 'getKarma',
+        args: poolQueryAddress ? [poolQueryAddress, BigInt(124651), BigInt(100e18)] : undefined,
+      },
+    ],
+    query: { enabled: !!karmaFactoryAddress && !!poolQueryAddress },
+  });
+
+  const discoveredKarmaFromFactory = factoryCachedOracle?.[0]?.result as Address | undefined;
+
+  const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+  const activeKarmaAddress = useMemo<Address | undefined>(() => {
+    if (lookupMode === 'oracle') {
+      const trimmed = oracleAddressInput.trim();
+      return isAddress(trimmed) ? (trimmed as Address) : undefined;
+    }
+
+    if (!poolQueryAddress) {
+      return undefined;
+    }
+    if (poolOracleAddress && poolOracleAddress !== ZERO_ADDRESS) {
+      return poolOracleAddress;
+    }
+    if (discoveredKarmaFromFactory && discoveredKarmaFromFactory !== ZERO_ADDRESS) {
+      return discoveredKarmaFromFactory;
+    }
+    return undefined;
+  }, [lookupMode, oracleAddressInput, poolQueryAddress, poolOracleAddress, discoveredKarmaFromFactory]);
+
   // ── On-chain Reads for Karma Contract ─────────────────────────────────────
   const {
     data: karmaData,
@@ -222,73 +267,14 @@ export default function SubmitPriceClient() {
 
   // Validation
   useEffect(() => {
-    if (karmaData && description !== undefined && poolAddr !== undefined) {
+    if (!activeKarmaAddress) {
+      setIsValidOracle(false);
+    } else if (karmaData && description !== undefined && poolAddr !== undefined) {
       setIsValidOracle(true);
     } else if (karmaData && karmaData.slice(0, 2).some((d) => d.error)) {
       setIsValidOracle(false);
     }
-  }, [karmaData, description, poolAddr]);
-
-  // ── On-chain Reads for Pool Query (if user uses Pool mode) ────────────────
-  const poolQueryAddress = isAddress(poolAddressInput.trim())
-    ? (poolAddressInput.trim() as Address)
-    : undefined;
-
-  const { data: poolData, isLoading: isPoolLoading } = useReadContracts({
-    contracts: [
-      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'poolName' },
-      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'oracle' },
-      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'baseToken' },
-      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'bullCoin' },
-      { address: poolQueryAddress, abi: PredictionPoolABI, functionName: 'bearCoin' },
-    ],
-    query: { enabled: !!poolQueryAddress && lookupMode === 'pool' },
-  });
-
-  const poolName = poolData?.[0]?.result as string | undefined;
-  const poolOracleAddress = poolData?.[1]?.result as Address | undefined;
-
-  // Check if KarmaAdapterFactory has cached an oracle for this pool
-  const { data: factoryCachedOracle, refetch: refetchFactoryKarma } = useReadContracts({
-    contracts: [
-      {
-        address: karmaFactoryAddress,
-        abi: KarmaAdapterFactoryABI,
-        functionName: 'getKarma',
-        args: poolQueryAddress ? [poolQueryAddress, BigInt(124651), BigInt(100e18)] : undefined,
-      },
-    ],
-    query: { enabled: !!karmaFactoryAddress && !!poolQueryAddress },
-  });
-
-  const discoveredKarmaFromFactory = factoryCachedOracle?.[0]?.result as Address | undefined;
-
-  // Auto-resolve oracle when entered via pool mode
-  useEffect(() => {
-    if (lookupMode === 'pool') {
-      if (!poolQueryAddress) {
-        setActiveKarmaAddress(undefined);
-        return;
-      }
-      // 1. Check if the pool's own oracle is a valid Karma
-      if (poolOracleAddress && poolOracleAddress !== '0x0000000000000000000000000000000000000000') {
-        setActiveKarmaAddress(poolOracleAddress);
-        return;
-      }
-      // 2. Otherwise check if factory has an instance
-      if (
-        discoveredKarmaFromFactory &&
-        discoveredKarmaFromFactory !== '0x0000000000000000000000000000000000000000'
-      ) {
-        setActiveKarmaAddress(discoveredKarmaFromFactory);
-        return;
-      }
-      // 3. Clear previous oracle if pool lookup resolves none
-      if (!isPoolLoading) {
-        setActiveKarmaAddress(undefined);
-      }
-    }
-  }, [lookupMode, poolQueryAddress, poolOracleAddress, discoveredKarmaFromFactory, isPoolLoading]);
+  }, [activeKarmaAddress, karmaData, description, poolAddr]);
 
   // ── On-chain Reads for User-Specific Data ─────────────────────────────────
   const { data: userData, refetch: refetchUser } = useReadContracts({
@@ -534,14 +520,7 @@ export default function SubmitPriceClient() {
             </div>
             <div className="flex bg-stone-100 dark:bg-[#1a1d28] p-1 rounded-xl text-xs font-medium">
               <button
-                onClick={() => {
-                  setLookupMode('oracle');
-                  if (isAddress(oracleAddressInput.trim())) {
-                    setActiveKarmaAddress(oracleAddressInput.trim() as Address);
-                  } else {
-                    setActiveKarmaAddress(undefined);
-                  }
-                }}
+                onClick={() => setLookupMode('oracle')}
                 className={`px-3 py-1.5 rounded-lg transition-all ${
                   lookupMode === 'oracle'
                     ? 'bg-amber-600 dark:bg-amber-500 text-white dark:text-stone-950 shadow-xs font-bold'
@@ -551,16 +530,7 @@ export default function SubmitPriceClient() {
                 Oracle Address
               </button>
               <button
-                onClick={() => {
-                  setLookupMode('pool');
-                  if (poolOracleAddress && poolOracleAddress !== '0x0000000000000000000000000000000000000000') {
-                    setActiveKarmaAddress(poolOracleAddress);
-                  } else if (discoveredKarmaFromFactory && discoveredKarmaFromFactory !== '0x0000000000000000000000000000000000000000') {
-                    setActiveKarmaAddress(discoveredKarmaFromFactory);
-                  } else {
-                    setActiveKarmaAddress(undefined);
-                  }
-                }}
+                onClick={() => setLookupMode('pool')}
                 className={`px-3 py-1.5 rounded-lg transition-all ${
                   lookupMode === 'pool'
                     ? 'bg-amber-600 dark:bg-amber-500 text-white dark:text-stone-950 shadow-xs font-bold'
@@ -581,13 +551,7 @@ export default function SubmitPriceClient() {
                 <Input
                   type="text"
                   value={oracleAddressInput}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setOracleAddressInput(val);
-                    if (isAddress(val.trim())) {
-                      setActiveKarmaAddress(val.trim() as Address);
-                    }
-                  }}
+                  onChange={(e) => setOracleAddressInput(e.target.value)}
                   placeholder="0x... (Karma oracle address)"
                   className="flex-1 font-mono text-sm rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border-zinc-200 dark:border-zinc-700 focus-visible:ring-violet-500"
                 />
