@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   useAccount,
   useReadContracts,
@@ -268,11 +268,11 @@ export default function SubmitPriceClient() {
 
   // Validation
   useEffect(() => {
-    if (!activeKarmaAddress) {
+    if (!activeKarmaAddress || !karmaData) {
       setIsValidOracle(false);
-    } else if (karmaData && description !== undefined && poolAddr !== undefined) {
+    } else if (description !== undefined && poolAddr !== undefined) {
       setIsValidOracle(true);
-    } else if (karmaData && karmaData.slice(0, 2).some((d) => d.error)) {
+    } else if (karmaData.slice(0, 2).some((d) => d.error)) {
       setIsValidOracle(false);
     }
   }, [activeKarmaAddress, karmaData, description, poolAddr]);
@@ -326,8 +326,17 @@ export default function SubmitPriceClient() {
   const userSubmittedTime = userSubmission?.[2];
 
   // ── Fetch Recent PriceSubmitted Events ────────────────────────────────────
+  const eventsRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    eventsRequestIdRef.current += 1;
+    setRecentEvents([]);
+    setIsLoadingEvents(false);
+  }, [activeKarmaAddress]);
+
   const fetchRecentEvents = useCallback(async () => {
     if (!publicClient || !activeKarmaAddress || !isValidOracle) return;
+    const requestId = ++eventsRequestIdRef.current;
     setIsLoadingEvents(true);
     try {
       const logs = await publicClient.getLogs({
@@ -337,6 +346,8 @@ export default function SubmitPriceClient() {
         ),
         fromBlock: 'earliest',
       });
+
+      if (requestId !== eventsRequestIdRef.current) return;
 
       const formatted: PriceEvent[] = logs
         .map((log) => ({
@@ -351,9 +362,12 @@ export default function SubmitPriceClient() {
 
       setRecentEvents(formatted);
     } catch (e) {
+      if (requestId !== eventsRequestIdRef.current) return;
       console.warn('Could not fetch past PriceSubmitted logs:', e);
     } finally {
-      setIsLoadingEvents(false);
+      if (requestId === eventsRequestIdRef.current) {
+        setIsLoadingEvents(false);
+      }
     }
   }, [publicClient, activeKarmaAddress, isValidOracle]);
 
